@@ -19,7 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use itertools::{Itertools, enumerate};
 use prometheus::IntGauge;
-use prometheus::core::{AtomicU64, GenericCounter};
+use prometheus::core::{AtomicU64, Collector, GenericCounter};
+use prometheus::proto::{LabelPair, MetricFamily};
 use risingwave_common::id::{JobId, TableId};
 use risingwave_hummock_sdk::change_log::TableChangeLog;
 use risingwave_hummock_sdk::compact_task::CompactTask;
@@ -336,11 +337,12 @@ pub fn trigger_epoch_stat(metrics: &MetaMetrics, version: &HummockVersion) {
     );
 }
 
-pub fn remove_compaction_group_in_sst_stat(
+pub fn remove_compaction_group_metrics(
     metrics: &MetaMetrics,
     compaction_group_id: CompactionGroupId,
     max_level: usize,
 ) {
+    let group_label = compaction_group_id.to_string();
     let mut idx = 0;
     loop {
         let level_label = build_level_metrics_label(compaction_group_id, idx);
@@ -348,12 +350,10 @@ pub fn remove_compaction_group_in_sst_stat(
             .level_sst_num
             .remove_label_values(&[&level_label])
             .is_ok();
-
         metrics
             .level_file_size
             .remove_label_values(&[&level_label])
             .ok();
-
         metrics
             .level_compact_cnt
             .remove_label_values(&[&level_label])
@@ -364,21 +364,104 @@ pub fn remove_compaction_group_in_sst_stat(
         idx += 1;
     }
 
-    let overlapping_level_label = build_level_l0_metrics_label(compaction_group_id, true);
-    let non_overlap_level_label = build_level_l0_metrics_label(compaction_group_id, false);
-    metrics
-        .level_sst_num
-        .remove_label_values(&[&overlapping_level_label])
-        .ok();
-    metrics
-        .level_sst_num
-        .remove_label_values(&[&non_overlap_level_label])
-        .ok();
+    for level_label in [
+        build_compact_task_l0_stat_metrics_label(compaction_group_id, true, false),
+        build_compact_task_l0_stat_metrics_label(compaction_group_id, false, false),
+        build_compact_task_l0_stat_metrics_label(compaction_group_id, true, true),
+    ] {
+        metrics
+            .level_sst_num
+            .remove_label_values(&[&level_label])
+            .ok();
+    }
 
     remove_compacting_task_stat(metrics, compaction_group_id, max_level);
+    remove_compact_skip_frequency(metrics, compaction_group_id, max_level);
+    remove_lsm_stat(metrics, &group_label);
     remove_split_stat(metrics, compaction_group_id);
-    remove_compact_task_metrics(metrics, compaction_group_id, max_level);
+    remove_compact_task_metrics(metrics, &group_label);
     remove_compaction_group_stat(metrics, compaction_group_id);
+}
+
+fn label_value_equals(labels: &[LabelPair], label_name: &str, expected_value: &str) -> bool {
+    labels
+        .iter()
+        .any(|label| label.name() == label_name && label.value() == expected_value)
+}
+
+fn remove_metric_labels_by_label(
+    metric_families: Vec<MetricFamily>,
+    label_name: &str,
+    label_value: &str,
+    mut remove_labels: impl FnMut(&HashMap<&str, &str>),
+) {
+    for metric_family in metric_families {
+        for metric in metric_family.get_metric() {
+            let labels = metric.get_label();
+            if label_value_equals(labels, label_name, label_value) {
+                let labels = labels
+                    .iter()
+                    .map(|label| (label.name(), label.value()))
+                    .collect();
+                remove_labels(&labels);
+            }
+        }
+    }
+}
+
+fn remove_lsm_stat(metrics: &MetaMetrics, group_label: &str) {
+    metrics
+        .write_stop_compaction_groups
+        .remove_label_values(&[group_label])
+        .ok();
+    metrics
+        .compact_pending_bytes
+        .remove_label_values(&[group_label])
+        .ok();
+
+    remove_metric_labels_by_label(
+        metrics.compact_frequency.collect(),
+        "group",
+        group_label,
+        |labels| {
+            metrics.compact_frequency.remove(labels).ok();
+        },
+    );
+    remove_metric_labels_by_label(
+        metrics.compact_level_compression_ratio.collect(),
+        "group",
+        group_label,
+        |labels| {
+            metrics.compact_level_compression_ratio.remove(labels).ok();
+        },
+    );
+}
+
+fn remove_compact_skip_frequency(
+    metrics: &MetaMetrics,
+    compaction_group_id: CompactionGroupId,
+    max_level: usize,
+) {
+    for start_level in 0..=max_level {
+        for target_level in 0..=max_level {
+            let level_label = format!(
+                "cg{}-{}-to-{}",
+                compaction_group_id, start_level, target_level
+            );
+            for skip_type in [
+                "write-amp",
+                "count",
+                "pending-files",
+                "overlapping",
+                "picker",
+            ] {
+                metrics
+                    .compact_skip_frequency
+                    .remove_label_values(&[level_label.as_str(), skip_type])
+                    .ok();
+            }
+        }
+    }
 }
 
 pub fn remove_compacting_task_stat(
@@ -637,25 +720,11 @@ pub fn trigger_split_stat(metrics: &MetaMetrics, version: &HummockVersion) {
     }
 }
 
-pub fn build_level_metrics_label(
-    compaction_group_id: CompactionGroupId,
-    level_idx: usize,
-) -> String {
+fn build_level_metrics_label(compaction_group_id: CompactionGroupId, level_idx: usize) -> String {
     format!("cg{}_L{}", compaction_group_id, level_idx)
 }
 
-pub fn build_level_l0_metrics_label(
-    compaction_group_id: CompactionGroupId,
-    overlapping: bool,
-) -> String {
-    if overlapping {
-        format!("cg{}_l0_sub_overlapping", compaction_group_id)
-    } else {
-        format!("cg{}_l0_sub_non_overlap", compaction_group_id)
-    }
-}
-
-pub fn build_compact_task_stat_metrics_label(
+fn build_compact_task_stat_metrics_label(
     compaction_group_id: CompactionGroupId,
     select_level: usize,
     target_level: usize,
@@ -666,7 +735,7 @@ pub fn build_compact_task_stat_metrics_label(
     )
 }
 
-pub fn build_compact_task_l0_stat_metrics_label(
+fn build_compact_task_l0_stat_metrics_label(
     compaction_group_id: CompactionGroupId,
     overlapping: bool,
     partition: bool,
@@ -687,37 +756,42 @@ pub fn build_compact_task_level_type_metrics_label(
     format!("L{}->L{}", select_level, target_level)
 }
 
-pub fn remove_compact_task_metrics(
-    metrics: &MetaMetrics,
-    compaction_group_id: CompactionGroupId,
-    max_level: usize,
-) {
-    for select_level in 0..=max_level {
-        for target_level in 0..=max_level {
-            let level_type_label =
-                build_compact_task_level_type_metrics_label(select_level, target_level);
-            let should_continue = metrics
-                .l0_compact_level_count
-                .remove_label_values(&[&compaction_group_id.to_string(), &level_type_label])
-                .is_ok();
-
+fn remove_compact_task_metrics(metrics: &MetaMetrics, group_label: &str) {
+    remove_metric_labels_by_label(
+        metrics.l0_compact_level_count.collect(),
+        "group",
+        group_label,
+        |labels| {
+            metrics.l0_compact_level_count.remove(labels).ok();
+        },
+    );
+    remove_metric_labels_by_label(
+        metrics.compact_task_size.collect(),
+        "group",
+        group_label,
+        |labels| {
+            metrics.compact_task_size.remove(labels).ok();
+        },
+    );
+    remove_metric_labels_by_label(
+        metrics.compact_task_file_count.collect(),
+        "group",
+        group_label,
+        |labels| {
+            metrics.compact_task_file_count.remove(labels).ok();
+        },
+    );
+    remove_metric_labels_by_label(
+        metrics.compact_task_trivial_move_sst_count.collect(),
+        "group",
+        group_label,
+        |labels| {
             metrics
-                .compact_task_size
-                .remove_label_values(&[&compaction_group_id.to_string(), &level_type_label])
+                .compact_task_trivial_move_sst_count
+                .remove(labels)
                 .ok();
-
-            metrics
-                .compact_task_size
-                .remove_label_values(&[
-                    &compaction_group_id.to_string(),
-                    &format!("{} uncompressed", level_type_label),
-                ])
-                .ok();
-            if !should_continue {
-                break;
-            }
-        }
-    }
+        },
+    );
 }
 
 pub fn trigger_compact_tasks_stat(
@@ -757,4 +831,90 @@ pub fn trigger_compact_tasks_stat(
             *group_id,
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use prometheus::Registry;
+
+    use super::*;
+
+    fn contains_label_value(
+        metric_families: &[MetricFamily],
+        label_name: &str,
+        label_value: &str,
+    ) -> bool {
+        metric_families.iter().any(|metric_family| {
+            metric_family.get_metric().iter().any(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|label| label.name() == label_name && label.value() == label_value)
+            })
+        })
+    }
+
+    fn contains_label_prefix(
+        metric_families: &[MetricFamily],
+        label_name: &str,
+        label_prefix: &str,
+    ) -> bool {
+        metric_families.iter().any(|metric_family| {
+            metric_family.get_metric().iter().any(|metric| {
+                metric.get_label().iter().any(|label| {
+                    label.name() == label_name && label.value().starts_with(label_prefix)
+                })
+            })
+        })
+    }
+
+    #[test]
+    fn test_remove_compaction_group_metrics_removes_stale_lsm_labels() {
+        let registry = Registry::new();
+        let metrics = MetaMetrics::for_test(&registry);
+        let compaction_group_id: CompactionGroupId = 42.into();
+        let group_label = compaction_group_id.to_string();
+        let l0_partition_label =
+            build_compact_task_l0_stat_metrics_label(compaction_group_id, true, true);
+
+        metrics
+            .level_sst_num
+            .with_label_values(&[&l0_partition_label])
+            .set(1);
+        metrics
+            .compact_pending_bytes
+            .with_label_values(&[&group_label])
+            .set(1);
+        metrics
+            .compact_level_compression_ratio
+            .with_label_values(&[group_label.as_str(), "1", "Lz4"])
+            .set(1.0);
+        metrics
+            .compact_task_size
+            .with_label_values(&[group_label.as_str(), "L0->L1"])
+            .observe(1.0);
+
+        remove_compaction_group_metrics(&metrics, compaction_group_id, 1);
+
+        assert!(!contains_label_prefix(
+            &metrics.level_sst_num.collect(),
+            "level_index",
+            &format!("cg{}_", compaction_group_id)
+        ));
+        assert!(!contains_label_value(
+            &metrics.compact_pending_bytes.collect(),
+            "group",
+            &group_label
+        ));
+        assert!(!contains_label_value(
+            &metrics.compact_level_compression_ratio.collect(),
+            "group",
+            &group_label
+        ));
+        assert!(!contains_label_value(
+            &metrics.compact_task_size.collect(),
+            "group",
+            &group_label
+        ));
+    }
 }
